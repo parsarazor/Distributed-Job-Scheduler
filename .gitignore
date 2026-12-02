@@ -7,6 +7,7 @@
 /scheduler
 /worker
 /demo
+/benchmark
 /bin/
 /dist/
 
@@ -43,6 +44,7 @@ go.work.sum
 *.log
 tmp/
 data/
+/benchmark-results/
 
 # HTML test reports (regeneratable) - uncomment if you don't want these in git
 # docs/*.html

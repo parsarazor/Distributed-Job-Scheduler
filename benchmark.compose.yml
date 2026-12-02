@@ -1,0 +1,11 @@
+services:
+  postgres:
+    ports:
+      - "127.0.0.1:55432:5432"
+  scheduler:
+    environment:
+      REAPER_INTERVAL: "1s"
+  worker:
+    environment:
+      MAX_CONCURRENCY: "100"
+      LEASE_TTL: "5s"
