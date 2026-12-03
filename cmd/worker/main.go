@@ -55,6 +55,17 @@ func run() error {
 	if env := os.Getenv("APP_ENV"); env == "development" || env == "demo" {
 		slog.Warn("registering simulated send-email handler", "environment", env)
 		w.HandleFunc(sendemail.Name, sendemail.Handle)
+		w.HandleFunc("benchmark-noop", func(context.Context, *worker.Job) error { return nil })
+		w.HandleFunc("benchmark-hold", func(ctx context.Context, _ *worker.Job) error {
+			timer := time.NewTimer(100 * time.Millisecond)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-timer.C:
+				return nil
+			}
+		})
 	}
 	ready := func(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
