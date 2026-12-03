@@ -390,9 +390,9 @@ func (h *harness) runningJobs(ctx context.Context) ([]string, error) {
 }
 
 type runningJobLease struct {
-	ID             string
-	LeaseExpiresAt time.Time
-	HasLease       bool
+	ID             string    `json:"id"`
+	LeaseExpiresAt time.Time `json:"lease_expires_at"`
+	HasLease       bool      `json:"has_lease"`
 }
 
 func (h *harness) runningJobsWithLeases(ctx context.Context) ([]runningJobLease, error) {
@@ -1120,11 +1120,17 @@ func analyzeLeaseExpiryRecovery(data *runData, snapshots []runningJobLease) leas
 	reclaim := make([]float64, 0)
 	terminal := make([]float64, 0)
 	jobsWithExpiry := make(map[string]bool)
+	seenSnapshots := make(map[string]bool)
 	expiredLeases := 0
 	for _, snap := range snapshots {
 		if !snap.HasLease {
 			continue
 		}
+		snapshotKey := snap.ID + "\x00" + snap.LeaseExpiresAt.UTC().Format(time.RFC3339Nano)
+		if seenSnapshots[snapshotKey] {
+			continue
+		}
+		seenSnapshots[snapshotKey] = true
 		events := data.events[snap.ID]
 		expireIndex := -1
 		for i, ev := range events {
