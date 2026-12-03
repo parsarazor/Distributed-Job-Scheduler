@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/csv"
 	"encoding/json"
 	"errors"
@@ -13,17 +14,20 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	apiv1 "github.com/parsarazor/distributed-job-scheduler/pkg/api/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 )
@@ -40,6 +44,8 @@ type options struct {
 	schedulerAddr     string
 	databaseURL       string
 	adminToken        string
+	insecure          bool
+	composeDir        string
 	tenants           int
 	maxInFlight       int
 	submitters        int
@@ -147,7 +153,9 @@ func main() {
 	flag.StringVar(&opts.outDir, "out", "benchmark-results", "output directory")
 	flag.StringVar(&opts.schedulerAddr, "scheduler", "127.0.0.1:50051", "scheduler gRPC address")
 	flag.StringVar(&opts.databaseURL, "database", "postgres://scheduler:scheduler@127.0.0.1:55432/scheduler?sslmode=disable", "Postgres DSN")
-	flag.StringVar(&opts.adminToken, "admin-token", os.Getenv("ADMIN_TOKEN"), "scheduler admin token")
+	opts.adminToken = os.Getenv("ADMIN_TOKEN")
+	flag.BoolVar(&opts.insecure, "insecure", false, "use plaintext gRPC (required for the local Compose scheduler)")
+	flag.StringVar(&opts.composeDir, "compose-dir", ".", "directory containing docker-compose.yml and benchmark.compose.yml")
 	flag.IntVar(&opts.tenants, "tenants", 20, "tenants per run")
 	flag.IntVar(&opts.maxInFlight, "tenant-max-in-flight", 25, "per-tenant dispatched/running cap")
 	flag.IntVar(&opts.submitters, "submitters", 32, "concurrent submission goroutines")
@@ -167,8 +175,18 @@ func main() {
 
 func run(opts options) error {
 	if opts.adminToken == "" {
-		return errors.New("admin token is required (flag or ADMIN_TOKEN)")
+		return errors.New("ADMIN_TOKEN is required")
 	}
+	composeDir, err := filepath.Abs(opts.composeDir)
+	if err != nil {
+		return err
+	}
+	for _, file := range []string{"docker-compose.yml", "benchmark.compose.yml"} {
+		if _, err := os.Stat(filepath.Join(composeDir, file)); err != nil {
+			return fmt.Errorf("compose directory %s lacks %s: %w", composeDir, file, err)
+		}
+	}
+	opts.composeDir = composeDir
 	if opts.tenants <= 0 || opts.submitters <= 0 || opts.batch <= 0 {
 		return errors.New("tenants, submitters and batch must be positive")
 	}
@@ -203,7 +221,11 @@ func run(opts options) error {
 }
 
 func newHarness(opts options) (*harness, error) {
-	conn, err := grpc.NewClient(opts.schedulerAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	transportCredentials := credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS12})
+	if opts.insecure {
+		transportCredentials = insecure.NewCredentials()
+	}
+	conn, err := grpc.NewClient(opts.schedulerAddr, grpc.WithTransportCredentials(transportCredentials))
 	if err != nil {
 		return nil, err
 	}
@@ -500,7 +522,7 @@ func (h *harness) extract(ctx context.Context) (*runData, error) {
 					j.ClaimedAt = &t
 				}
 			}
-			if ev.From == "running" && (ev.To == "succeeded" || ev.To == "failed") && j.CompletionAt == nil {
+			if executionCompletion(ev) && j.CompletionAt == nil {
 				t := ev.OccurredAt
 				j.CompletionAt = &t
 			}
@@ -518,6 +540,10 @@ func (h *harness) extract(ctx context.Context) (*runData, error) {
 
 func terminalStatus(status string) bool {
 	return status == "succeeded" || status == "dead" || status == "cancelled"
+}
+
+func executionCompletion(ev eventRow) bool {
+	return ev.From == "running" && (ev.To == "succeeded" || ev.To == "failed") && !strings.Contains(ev.Message, "lease expired")
 }
 
 func writeCSV(path string, header []string, rows [][]string) error {
@@ -681,12 +707,13 @@ func baseSummary(h *harness, mode string, a analysis) map[string]any {
 			"lease_ttl":              "5s",
 			"reaper_interval":        "1s",
 			"target_outstanding":     h.opts.targetOutstanding,
+			"plaintext_grpc":         h.opts.insecure,
 		},
 		"analysis":   a,
 		"tenant_ids": h.tenantIDs(),
 		"notes": []string{
 			"worker_claim_committed_at is the first pending->running audit event",
-			"completion_committed_at is the first running->succeeded/failed audit event",
+			"completion_committed_at is the first running->succeeded/failed audit event, excluding lease-expiry reaper transitions",
 			"all timestamps are UTC; database creation timestamps and scheduler audit timestamps share the host clock",
 		},
 	}
@@ -817,7 +844,8 @@ func (h *harness) runLatency(dir string) error {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	sequences := make(chan int64)
+	arrivalCapacity := int(h.opts.rate*(h.opts.warmup+h.opts.duration).Seconds()) + h.opts.submitters + 1024
+	sequences := make(chan int64, arrivalCapacity)
 	wg := &sync.WaitGroup{}
 	for worker := 0; worker < h.opts.submitters; worker++ {
 		wg.Add(1)
@@ -898,10 +926,10 @@ func (h *harness) runLatency(dir string) error {
 	})
 }
 
-func composeCmd(ctx context.Context, args ...string) (string, error) {
+func composeCmd(ctx context.Context, composeDir string, args ...string) (string, error) {
 	all := append([]string{"compose", "-f", "docker-compose.yml", "-f", "benchmark.compose.yml"}, args...)
 	cmd := exec.CommandContext(ctx, "docker", all...)
-	cmd.Dir = "/home/ubuntu/repos/Distributed-Job-Scheduler"
+	cmd.Dir = composeDir
 	out, err := cmd.CombinedOutput()
 	return string(out), err
 }
@@ -925,8 +953,8 @@ func waitHTTPReady(url string, timeout time.Duration) error {
 	}
 }
 
-func killWorker(ctx context.Context) (time.Time, time.Time, string, error) {
-	idOut, err := composeCmd(ctx, "ps", "-q", "worker")
+func killWorker(ctx context.Context, composeDir string) (time.Time, time.Time, string, error) {
+	idOut, err := composeCmd(ctx, composeDir, "ps", "-q", "worker")
 	if err != nil {
 		return time.Time{}, time.Time{}, idOut, err
 	}
@@ -942,9 +970,9 @@ func killWorker(ctx context.Context) (time.Time, time.Time, string, error) {
 }
 
 func (h *harness) restartWorkerAfterKill(ctx context.Context) error {
-	out, err := composeCmd(ctx, "start", "worker")
+	out, err := composeCmd(ctx, h.opts.composeDir, "start", "worker")
 	if err != nil {
-		upOut, upErr := composeCmd(ctx, "up", "-d", "--no-deps", "worker")
+		upOut, upErr := composeCmd(ctx, h.opts.composeDir, "up", "-d", "--no-deps", "worker")
 		if upErr != nil {
 			return fmt.Errorf("restart worker: start failed: %v (%s); up failed: %v (%s)", err, strings.TrimSpace(out), upErr, strings.TrimSpace(upOut))
 		}
@@ -968,7 +996,7 @@ func (h *harness) runChaos(dir string) error {
 	for round := 0; round < h.opts.kills; round++ {
 		baseline, _ := h.runningEvents(ctx)
 		runningBeforeKill, _ := h.runningJobsWithLeases(ctx)
-		killStart, killEnd, out, err := killWorker(ctx)
+		killStart, killEnd, out, err := killWorker(ctx, h.opts.composeDir)
 		if err != nil {
 			killErrors = append(killErrors, fmt.Sprintf("kill %d: %v: %s", round+1, err, strings.TrimSpace(out)))
 		}
@@ -1138,7 +1166,7 @@ func analyzeLeaseExpiryRecovery(data *runData, snapshots []runningJobLease) leas
 func (h *harness) duplicateExecutions(since time.Time, dir string) (duplicateAttempts int, duplicatedPairs int, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	out, err := composeCmd(ctx, "logs", "--no-color", "--since", since.Format(time.RFC3339Nano), "worker")
+	out, err := composeCmd(ctx, h.opts.composeDir, "logs", "--no-color", "--since", since.Format(time.RFC3339Nano), "worker")
 	if err != nil {
 		return 0, 0, fmt.Errorf("read worker logs: %w", err)
 	}
@@ -1168,8 +1196,8 @@ func (h *harness) duplicateExecutions(since time.Time, dir string) (duplicateAtt
 	return duplicateAttempts, duplicatedPairs, nil
 }
 
-func serviceHealth(ctx context.Context, service string) (string, error) {
-	idOut, err := composeCmd(ctx, "ps", "-q", service)
+func serviceHealth(ctx context.Context, composeDir, service string) (string, error) {
+	idOut, err := composeCmd(ctx, composeDir, "ps", "-q", service)
 	if err != nil {
 		return "", err
 	}
@@ -1185,10 +1213,10 @@ func serviceHealth(ctx context.Context, service string) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
-func waitServiceHealthy(ctx context.Context, service string, timeout time.Duration) (time.Time, error) {
+func waitServiceHealthy(ctx context.Context, composeDir, service string, timeout time.Duration) (time.Time, error) {
 	deadline := time.Now().Add(timeout)
 	for {
-		health, err := serviceHealth(ctx, service)
+		health, err := serviceHealth(ctx, composeDir, service)
 		if err == nil && health == "healthy" {
 			return time.Now().UTC(), nil
 		}
@@ -1225,7 +1253,7 @@ func (h *harness) runBroker(dir string) error {
 	restartStart := time.Now().UTC()
 	restartDone := make(chan error, 1)
 	go func() {
-		out, err := composeCmd(ctx, "restart", "rabbitmq")
+		out, err := composeCmd(ctx, h.opts.composeDir, "restart", "rabbitmq")
 		if err != nil {
 			err = fmt.Errorf("%w: %s", err, strings.TrimSpace(out))
 		}
@@ -1233,7 +1261,7 @@ func (h *harness) runBroker(dir string) error {
 	}()
 	outageDetected := time.Time{}
 	for i := 0; i < 100; i++ {
-		health, err := serviceHealth(ctx, "rabbitmq")
+		health, err := serviceHealth(ctx, h.opts.composeDir, "rabbitmq")
 		if err == nil && health != "healthy" {
 			outageDetected = time.Now().UTC()
 			break
@@ -1260,7 +1288,13 @@ func (h *harness) runBroker(dir string) error {
 		probeCh <- probeResult{id: id, accepted: accepted, err: err}
 	}()
 	restartErr := <-restartDone
-	healthyAt, healthErr := waitServiceHealthy(ctx, "rabbitmq", 90*time.Second)
+	if restartErr != nil {
+		return fmt.Errorf("restart rabbitmq: %w", restartErr)
+	}
+	healthyAt, healthErr := waitServiceHealthy(ctx, h.opts.composeDir, "rabbitmq", 90*time.Second)
+	if healthErr != nil {
+		return fmt.Errorf("rabbitmq did not become healthy: %w", healthErr)
+	}
 	probe := <-probeCh
 	wg.Wait()
 	drained, remaining, err := h.waitDrain(ctx, 240*time.Second)
@@ -1277,7 +1311,7 @@ func (h *harness) runBroker(dir string) error {
 	a := analyze(data, h, time.Time{}, time.Time{}, false)
 	probeCompletion := time.Time{}
 	for _, ev := range data.events[probe.id] {
-		if ev.From == "running" && (ev.To == "succeeded" || ev.To == "failed") {
+		if executionCompletion(ev) {
 			probeCompletion = ev.OccurredAt
 			break
 		}
@@ -1345,7 +1379,8 @@ func (h *harness) outboxOutageCounts(ctx context.Context, start, end time.Time) 
 }
 
 func (h *harness) runDatabase(dir string) error {
-	ctx := context.Background()
+	ctx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
 	runStart := time.Now().UTC()
 	wg := h.submitBatchAsync(ctx, h.opts.batch, h.opts.submitters, true, jobHold)
 	if err := h.waitRunningEvents(ctx, 2, 45*time.Second); err != nil {
@@ -1354,16 +1389,35 @@ func (h *harness) runDatabase(dir string) error {
 	_ = h.waitAcceptedAtLeast(int64(min(500, h.opts.batch/4)), 30*time.Second)
 	inFlightBefore, _ := h.runningJobs(ctx)
 	pauseStart := time.Now().UTC()
-	pauseOut, pauseErr := composeCmd(ctx, "pause", "postgres")
+	pauseOut, pauseErr := composeCmd(ctx, h.opts.composeDir, "pause", "postgres")
 	if pauseErr != nil {
 		return fmt.Errorf("pause postgres: %w: %s", pauseErr, strings.TrimSpace(pauseOut))
 	}
-	time.Sleep(h.opts.pause)
+	postgresPaused := true
+	defer func() {
+		if !postgresPaused {
+			return
+		}
+		unpauseCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		out, err := composeCmd(unpauseCtx, h.opts.composeDir, "unpause", "postgres")
+		cancel()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "benchmark: failed to unpause postgres: %v: %s\n", err, strings.TrimSpace(out))
+		}
+	}()
+	timer := time.NewTimer(h.opts.pause)
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+		timer.Stop()
+		return fmt.Errorf("interrupted while postgres was paused: %w", ctx.Err())
+	}
 	unpauseStart := time.Now().UTC()
-	unpauseOut, unpauseErr := composeCmd(ctx, "unpause", "postgres")
+	unpauseOut, unpauseErr := composeCmd(ctx, h.opts.composeDir, "unpause", "postgres")
 	if unpauseErr != nil {
 		return fmt.Errorf("unpause postgres: %w: %s", unpauseErr, strings.TrimSpace(unpauseOut))
 	}
+	postgresPaused = false
 	unpausedAt := time.Now().UTC()
 	type probeResult struct {
 		id       string
@@ -1398,7 +1452,7 @@ func (h *harness) runDatabase(dir string) error {
 	firstCompletion := time.Time{}
 	for _, events := range data.events {
 		for _, ev := range events {
-			if ev.From == "running" && (ev.To == "succeeded" || ev.To == "failed") && !ev.OccurredAt.Before(unpausedAt) {
+			if executionCompletion(ev) && !ev.OccurredAt.Before(unpausedAt) {
 				if firstCompletion.IsZero() || ev.OccurredAt.Before(firstCompletion) {
 					firstCompletion = ev.OccurredAt
 				}
