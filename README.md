@@ -182,7 +182,7 @@ These are single-host Compose numbers, not multi-machine production numbers. The
 Reproduce:
 
 ```bash
-export ADMIN_TOKEN='benchmark-admin-token-0123456789abcdef'
+export ADMIN_TOKEN=$(openssl rand -hex 32)   # random per run; Compose and the harness both read it
 docker compose -f docker-compose.yml -f benchmark.compose.yml up -d --build
 go build -o /tmp/djs-benchmark ./cmd/benchmark
 /tmp/djs-benchmark -insecure -mode throughput -run-id throughput-1
