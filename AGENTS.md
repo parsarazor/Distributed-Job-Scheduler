@@ -4,7 +4,7 @@ Multi-tenant distributed background job scheduler in Go (`github.com/parsarazor/
 
 ## Commands
 
-CI sets `GOFLAGS=-mod=readonly` and `GOTOOLCHAIN=local` with Go `1.26.11` (`.github/workflows/ci.yml`, `go.mod`, `Dockerfile`).
+CI sets `GOFLAGS=-mod=readonly` and `GOTOOLCHAIN=local` with Go `1.26.12` (`.github/workflows/ci.yml`, `go.mod` `toolchain go1.26.12`; `go.mod` declares `go 1.26.11` and `Dockerfile` still builds with `golang:1.26.11-alpine3.23`).
 
 ### Fast, Docker-free checks (CI job: `checks`)
 
@@ -98,7 +98,7 @@ Compose files:
 
 ## Conventions
 
-- **Go toolchain & deps:** Target Go `1.26.11` with `GOFLAGS=-mod=readonly`. Keep `go.mod`/`go.sum` unchanged unless intentionally updating dependencies.
+- **Go toolchain & deps:** Use Go toolchain `1.26.12` (`go.mod` `toolchain` and CI; module directive remains `go 1.26.11`) with `GOFLAGS=-mod=readonly`. Keep `go.mod`/`go.sum` unchanged unless intentionally updating dependencies.
 - **Commit style:** Recent PRs predominantly use Conventional Commits (`feat:`, `fix:`, `test:`, `docs:`, `chore:`) with lowercase concise subjects; a few commits (e.g. benchmark harness) use plain capitalized imperatives. Prefer `type: short summary`.
 - **Errors & gRPC mapping:** Define sentinel errors in `internal/domain/errors.go`, wrap with `%w`, and match via `errors.Is`. Map domain errors to gRPC status codes centrally in `toGRPCError` (`internal/service/scheduler_grpc.go`) without leaking internal details.
 - **Priority mapping:** Never cast `int32(req.Priority)` to `domain.JobPriority`. Use `ProtoToDomainPriority` / `DomainToProtoPriority` in `internal/service/mapper.go` (proto ordinals 1–4 map to DB weights `0`, `2`, `5`, `10`).
