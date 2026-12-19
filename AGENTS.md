@@ -4,7 +4,7 @@ Multi-tenant distributed background job scheduler in Go (`github.com/parsarazor/
 
 ## Commands
 
-CI sets `GOFLAGS=-mod=readonly` and `GOTOOLCHAIN=local` with Go `1.26.12` (`.github/workflows/ci.yml`, `go.mod` `toolchain go1.26.12`; `go.mod` declares `go 1.26.11` and `Dockerfile` still builds with `golang:1.26.11-alpine3.23`).
+CI sets `GOFLAGS=-mod=readonly` and `GOTOOLCHAIN=local` with Go `1.26.12` (`.github/workflows/ci.yml`, `go.mod` `toolchain go1.26.12`; `go.mod` declares `go 1.26.11` and `Dockerfile` builds with `golang:1.26.12-alpine3.24`).
 
 ### Fast, Docker-free checks (CI job: `checks`)
 
